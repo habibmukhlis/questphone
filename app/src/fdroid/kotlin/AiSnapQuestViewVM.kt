@@ -1,15 +1,19 @@
 package neth.iecal.questphone
 
+import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.OrtSession.SessionOptions
+import ai.onnxruntime.TensorInfo
+import ai.onnxruntime.platform.Fp16Conversions
 import android.app.Application
 import android.content.Context
 import android.util.Log
 import androidx.lifecycle.application
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -19,6 +23,10 @@ import neth.iecal.questphone.app.screens.quest.view.ai_snap.getBitmapFromPath
 import neth.iecal.questphone.backed.repositories.QuestRepository
 import neth.iecal.questphone.backed.repositories.StatsRepository
 import neth.iecal.questphone.backed.repositories.UserRepository
+import neth.iecal.questphone.core.utils.MINIMUM_ZERO_SHOT_THRESHOLD
+import neth.iecal.questphone.core.utils.evaluateZeroShotFeatures
+import neth.iecal.questphone.core.utils.extractLogitsFloatArray
+import neth.iecal.questphone.core.utils.sanitizeZeroShotQueries
 import nethical.questphone.ai.padTokenIds
 import nethical.questphone.ai.preprocessBitmapToFloatBuffer
 import nethical.questphone.ai.tokenizeText
@@ -27,11 +35,9 @@ import nethical.questphone.data.EvaluationStep
 import nethical.questphone.data.json
 import nethical.questphone.data.quest.ai.snap.AiSnap
 import java.io.File
+import java.nio.IntBuffer
 import java.nio.LongBuffer
 import javax.inject.Inject
-
-
-const val MINIMUM_ZERO_SHOT_THRESHOLD = 0.08
 
 @HiltViewModel
 class AiSnapQuestViewVM @Inject constructor(
@@ -41,192 +47,402 @@ class AiSnapQuestViewVM @Inject constructor(
     application: Application,
 ) : ViewQuestVM(
     questRepository, userRepository, statsRepository, application,
-){
+) {
     val isAiEvaluating = MutableStateFlow(false)
     val isCameraScreen = MutableStateFlow(false)
     var aiQuest = AiSnap()
-
 
     val currentStep = MutableStateFlow(EvaluationStep.INITIALIZING)
     val error = MutableStateFlow<String?>(null)
     val results = MutableStateFlow<TaskValidationClient.ValidationResult?>(null)
     val isModelDownloaded = MutableStateFlow(true)
 
-
+    private val sessionLock = Any()
     private var modelSession: OrtSession? = null
     private var env: OrtEnvironment? = null
     private var isModelLoaded = false
-
-    private lateinit var modelId: String
-
+    private var isSessionUsingNnapi = false
+    private var loadedModelLastModified: Long = -1L
+    private var modelId: String? = null
     private var isOnlineInferencing = false
 
-    private val client = TaskValidationClient()
     init {
         viewModelScope.launch(Dispatchers.IO) {
-            loadModel()
+            loadModel(forEvaluation = false)
         }
     }
 
-    fun setAiSnap(){
+    fun setAiSnap() {
         aiQuest = json.decodeFromString<AiSnap>(commonQuestInfo.quest_json)
     }
 
-    fun onAiSnapQuestDone(){
+    fun onAiSnapQuestDone() {
         saveMarkedQuestToDb()
         isCameraScreen.value = false
     }
 
-
-    fun loadModel(): Boolean {
-        return try {
-            if (isModelLoaded) return true
-            currentStep.value = EvaluationStep.CHECKING_MODEL
-            env = OrtEnvironment.getEnvironment()
-            val sp = application.getSharedPreferences("models", Context.MODE_PRIVATE)
-            modelId = sp.getString("selected_one_shot_model", "online") ?: run {
-                error.value = "No model selected"
-                return false
-            }
-            Log.d("Loading mode",modelId)
-            if(modelId == "online"){
-                isModelLoaded = true
-                isOnlineInferencing = true
-                return true
-
-            }
-
-            Log.d("Loading Model","Starting to load model $modelId ")
-            val modelFile = File(application.filesDir, "$modelId.onnx")
-            if (!modelFile.exists()) {
-                isModelDownloaded.value = false
-                error.value = if (sp.contains("downloading")) {
-                    "Please wait until the model fully downloads"
-                } else {
-                    "Please download a model."
+    fun loadModel(forEvaluation: Boolean = false): Boolean {
+        return synchronized(sessionLock) {
+            try {
+                if (forEvaluation) {
+                    currentStep.value = EvaluationStep.CHECKING_MODEL
                 }
-                return false
-            }
-            currentStep.value = EvaluationStep.LOADING_MODEL
-            val opts = SessionOptions().apply {
-                addNnapi()
-                setExecutionMode(SessionOptions.ExecutionMode.SEQUENTIAL)
-                setOptimizationLevel(SessionOptions.OptLevel.ALL_OPT)
-            }
+                val sp = application.getSharedPreferences("models", Context.MODE_PRIVATE)
+                val selectedModel = sp.getString("selected_one_shot_model", "online")
+                if (selectedModel.isNullOrBlank()) {
+                    if (forEvaluation) {
+                        results.value = TaskValidationClient.ValidationResult(
+                            isValid = false,
+                            reason = "No model selected. Please choose and download a local model."
+                        )
+                        currentStep.value = EvaluationStep.COMPLETED
+                    }
+                    isModelLoaded = false
+                    return@synchronized false
+                }
 
-            modelSession = env!!.createSession(modelFile.absolutePath, opts)
-            isModelLoaded = true
-            return true
-        } catch (e: Exception) {
-            error.value = "Failed to load model: ${e.message}"
-            false
+                if (selectedModel == "online") {
+                    isModelLoaded = true
+                    isOnlineInferencing = true
+                    return@synchronized true
+                }
+
+                val modelFile = File(application.filesDir, "$selectedModel.onnx")
+                if (!modelFile.exists()) {
+                    isModelDownloaded.value = false
+                    if (forEvaluation) {
+                        val reasonMsg = if (sp.contains("downloading")) {
+                            "Please wait until the model fully downloads."
+                        } else {
+                            "Model not found. Please download a local model first."
+                        }
+                        results.value = TaskValidationClient.ValidationResult(
+                            isValid = false,
+                            reason = reasonMsg
+                        )
+                        currentStep.value = EvaluationStep.COMPLETED
+                    }
+                    isModelLoaded = false
+                    return@synchronized false
+                }
+
+                val tokenizerFile = File(application.filesDir, "tokenizer.model")
+                if (!tokenizerFile.exists()) {
+                    if (forEvaluation) {
+                        results.value = TaskValidationClient.ValidationResult(
+                            isValid = false,
+                            reason = "Tokenizer model is missing. Please wait for download or restart the app."
+                        )
+                        currentStep.value = EvaluationStep.COMPLETED
+                    }
+                    isModelLoaded = false
+                    return@synchronized false
+                }
+
+                val fileMtime = modelFile.lastModified()
+                if (isModelLoaded && modelSession != null && modelId == selectedModel && loadedModelLastModified == fileMtime) {
+                    isOnlineInferencing = false
+                    isModelDownloaded.value = true
+                    return@synchronized true
+                }
+
+                if (env == null) {
+                    env = OrtEnvironment.getEnvironment()
+                }
+                modelId = selectedModel
+                isOnlineInferencing = false
+
+                Log.d("AiSnapQuestViewVM", "Starting to load model $selectedModel")
+                if (forEvaluation) {
+                    currentStep.value = EvaluationStep.LOADING_MODEL
+                }
+
+                try {
+                    modelSession?.close()
+                } catch (_: Throwable) {}
+                modelSession = null
+
+                var createdSession: OrtSession? = null
+                var usingNnapi = false
+                SessionOptions().use { nnapiOpts ->
+                    val nnapiAdded = try {
+                        nnapiOpts.addNnapi()
+                        true
+                    } catch (e: Throwable) {
+                        Log.w("AiSnapQuestViewVM", "NNAPI not available: ${e.message}")
+                        false
+                    }
+                    nnapiOpts.setExecutionMode(SessionOptions.ExecutionMode.SEQUENTIAL)
+                    nnapiOpts.setOptimizationLevel(SessionOptions.OptLevel.ALL_OPT)
+                    if (nnapiAdded) {
+                        try {
+                            createdSession = env!!.createSession(modelFile.absolutePath, nnapiOpts)
+                            usingNnapi = true
+                        } catch (e: Throwable) {
+                            Log.w("AiSnapQuestViewVM", "NNAPI session creation failed, falling back to CPU: ${e.message}")
+                        }
+                    }
+                }
+
+                if (createdSession == null) {
+                    SessionOptions().use { cpuOpts ->
+                        cpuOpts.setExecutionMode(SessionOptions.ExecutionMode.SEQUENTIAL)
+                        cpuOpts.setOptimizationLevel(SessionOptions.OptLevel.ALL_OPT)
+                        createdSession = env!!.createSession(modelFile.absolutePath, cpuOpts)
+                        usingNnapi = false
+                    }
+                }
+
+                modelSession = createdSession
+                isSessionUsingNnapi = usingNnapi
+                loadedModelLastModified = fileMtime
+                isModelDownloaded.value = true
+                isModelLoaded = true
+                true
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                if (forEvaluation) {
+                    results.value = TaskValidationClient.ValidationResult(
+                        isValid = false,
+                        reason = "Failed to load model: ${e.message}"
+                    )
+                    currentStep.value = EvaluationStep.COMPLETED
+                }
+                isModelLoaded = false
+                false
+            }
+        }
+    }
+
+    private fun recreateCpuSession(environment: OrtEnvironment): OrtSession {
+        return synchronized(sessionLock) {
+            try {
+                modelSession?.close()
+            } catch (_: Throwable) {}
+            val modelFile = File(application.filesDir, "$modelId.onnx")
+            val cpuSession = SessionOptions().use { cpuOpts ->
+                cpuOpts.setExecutionMode(SessionOptions.ExecutionMode.SEQUENTIAL)
+                cpuOpts.setOptimizationLevel(SessionOptions.OptLevel.ALL_OPT)
+                environment.createSession(modelFile.absolutePath, cpuOpts)
+            }
+            modelSession = cpuSession
+            isSessionUsingNnapi = false
+            cpuSession
         }
     }
 
     fun evaluateQuest(onEvaluationComplete: () -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
-            if (!isModelLoaded && !loadModel()) return@launch
-            if(!isOnlineInferencing) {
+            resetResults()
+            if (!loadModel(forEvaluation = true)) return@launch
+            if (!isOnlineInferencing) {
                 runOfflineInference(onEvaluationComplete)
+            } else {
+                results.value = TaskValidationClient.ValidationResult(
+                    isValid = false,
+                    reason = "Online mode is not available in the F-Droid build. Please select a local AI model."
+                )
+                currentStep.value = EvaluationStep.COMPLETED
             }
-
         }
     }
 
-    fun resetResults(){
+    fun resetResults() {
         isAiEvaluating.value = true
         results.value = null
+        error.value = null
+        currentStep.value = EvaluationStep.INITIALIZING
     }
 
-    private fun runOfflineInference(onEvaluationComplete: () -> Unit){
+    private fun runOfflineInference(onEvaluationComplete: () -> Unit) {
         try {
             currentStep.value = EvaluationStep.INITIALIZING
-
 
             val photoFile = File(application.filesDir, AI_SNAP_PIC)
             currentStep.value = EvaluationStep.LOADING_IMAGE
 
             if (!photoFile.exists()) {
-                error.value = "Image file not found at ${photoFile.absolutePath}"
-                Log.d("Not Found",photoFile.absolutePath)
+                Log.d("AiSnapQuestViewVM", "Image file not found at ${photoFile.absolutePath}")
+                results.value = TaskValidationClient.ValidationResult(
+                    isValid = false,
+                    reason = "Image file not found."
+                )
+                currentStep.value = EvaluationStep.COMPLETED
                 return
             }
 
             val bitmap = getBitmapFromPath(photoFile.absolutePath)
+            if (bitmap == null) {
+                results.value = TaskValidationClient.ValidationResult(
+                    isValid = false,
+                    reason = "Failed to decode captured image."
+                )
+                currentStep.value = EvaluationStep.COMPLETED
+                return
+            }
 
             currentStep.value = EvaluationStep.PREPROCESSING
 
-            val queries = listOf(aiQuest.taskDescription)
-            val processedQueries = queries.map { "$it </s>" }
+            val queries = sanitizeZeroShotQueries(aiQuest.features, aiQuest.taskDescription)
+            if (queries.isEmpty()) {
+                bitmap.recycle()
+                results.value = TaskValidationClient.ValidationResult(
+                    isValid = false,
+                    reason = "Quest task description and features are empty."
+                )
+                currentStep.value = EvaluationStep.COMPLETED
+                return
+            }
 
             currentStep.value = EvaluationStep.TOKENIZING
 
             val tokenIdsList = try {
-                tokenizeText(application, processedQueries)
-            } catch (e: Exception) {
-                error.value = "Tokenization failed: ${e.message}"
+                tokenizeText(application, queries)
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                bitmap.recycle()
+                results.value = TaskValidationClient.ValidationResult(
+                    isValid = false,
+                    reason = "Tokenization failed: ${e.message}"
+                )
+                currentStep.value = EvaluationStep.COMPLETED
                 return
             }
 
-            val imageTensor = OnnxTensor.createTensor(
-                env,
-                preprocessBitmapToFloatBuffer(bitmap!!),
-                longArrayOf(1, 3, 224, 224)
-            )
+            val initialSession = modelSession
+            val environment = env
+            if (initialSession == null || environment == null) {
+                bitmap.recycle()
+                results.value = TaskValidationClient.ValidationResult(
+                    isValid = false,
+                    reason = "Model session is not initialized."
+                )
+                currentStep.value = EvaluationStep.COMPLETED
+                return
+            }
 
             val maxLength = 64
-            val padTokenId = 0
-            val paddedTokenIdsList = tokenIdsList.map { padTokenIds(it, maxLength, padTokenId) }
-            val flatTokenIds =
-                paddedTokenIdsList.flatMap { it.asList() }.map { it.toLong() }.toLongArray()
+            val padTokenId = 0L
+            val eosTokenId = 1L
+            val paddedTokenIdsList = tokenIdsList.map { padTokenIds(it, maxLength, padTokenId, eosTokenId) }
+            val flatTokenIds = paddedTokenIdsList.flatMap { it.asList() }.toLongArray()
 
-            val textTensor = OnnxTensor.createTensor(
-                env,
-                LongBuffer.wrap(flatTokenIds),
-                longArrayOf(paddedTokenIdsList.size.toLong(), maxLength.toLong())
-            )
+            val floatBuffer = preprocessBitmapToFloatBuffer(bitmap)
+            bitmap.recycle()
+
+            val imageShape = longArrayOf(1, 3, 224, 224)
+            val pixelValuesType = (initialSession.inputInfo["pixel_values"]?.info as? TensorInfo)?.type
+            val imageTensor = when (pixelValuesType) {
+                OnnxJavaType.FLOAT16 -> {
+                    val fp16Buf = Fp16Conversions.convertFloatBufferToFp16Buffer(floatBuffer)
+                    OnnxTensor.createTensor(environment, fp16Buf, imageShape, OnnxJavaType.FLOAT16)
+                }
+                OnnxJavaType.BFLOAT16 -> {
+                    val bf16Buf = Fp16Conversions.convertFloatBufferToBf16Buffer(floatBuffer)
+                    OnnxTensor.createTensor(environment, bf16Buf, imageShape, OnnxJavaType.BFLOAT16)
+                }
+                else -> {
+                    OnnxTensor.createTensor(environment, floatBuffer, imageShape)
+                }
+            }
+
+            val textShape = longArrayOf(paddedTokenIdsList.size.toLong(), maxLength.toLong())
+            val inputIdsType = (initialSession.inputInfo["input_ids"]?.info as? TensorInfo)?.type
+            val textTensor = if (inputIdsType == OnnxJavaType.INT32) {
+                val intIds = IntArray(flatTokenIds.size) { flatTokenIds[it].toInt() }
+                OnnxTensor.createTensor(environment, IntBuffer.wrap(intIds), textShape)
+            } else {
+                OnnxTensor.createTensor(environment, LongBuffer.wrap(flatTokenIds), textShape)
+            }
+
+            val maskTensor = if (initialSession.inputNames.contains("attention_mask")) {
+                val maskType = (initialSession.inputInfo["attention_mask"]?.info as? TensorInfo)?.type
+                if (maskType == OnnxJavaType.INT32) {
+                    val maskInts = IntArray(flatTokenIds.size) { if (flatTokenIds[it] != padTokenId) 1 else 0 }
+                    OnnxTensor.createTensor(environment, IntBuffer.wrap(maskInts), textShape)
+                } else {
+                    val maskLongs = LongArray(flatTokenIds.size) { if (flatTokenIds[it] != padTokenId) 1L else 0L }
+                    OnnxTensor.createTensor(environment, LongBuffer.wrap(maskLongs), textShape)
+                }
+            } else {
+                null
+            }
 
             currentStep.value = EvaluationStep.EVALUATING
 
-            val inputs = mapOf(
+            val inputs = mutableMapOf<String, OnnxTensor>(
                 "pixel_values" to imageTensor,
                 "input_ids" to textTensor
             )
-
-            val output = modelSession?.run(inputs)
-            val logitsTensor = output?.get(0) as? OnnxTensor
-            val logitsArray = logitsTensor?.floatBuffer?.array() ?: return
-
-            val probs = logitsArray.map { 1f / (1f + kotlin.math.exp(-it)) }
-            val sorted = queries.mapIndexed { i, q -> q to probs[i] }
-                .sortedByDescending { it.second }
-
-            results.value = TaskValidationClient.ValidationResult(
-                sorted[0].second > MINIMUM_ZERO_SHOT_THRESHOLD,
-                "Result Rate: " + sorted[0].second.toString()
-            )
-            currentStep.value = EvaluationStep.COMPLETED
-
-            if (sorted[0].second * 5> MINIMUM_ZERO_SHOT_THRESHOLD) {
-                onEvaluationComplete()
+            if (maskTensor != null) {
+                inputs["attention_mask"] = maskTensor
             }
 
-        } catch (e: Exception) {
-            error.value = "Evaluation failed: ${e.message}"
+            val logitsArray: FloatArray = try {
+                val resultOutput = try {
+                    initialSession.run(inputs)
+                } catch (runError: Throwable) {
+                    if (isSessionUsingNnapi) {
+                        Log.w("AiSnapQuestViewVM", "NNAPI execution failed at runtime, recreating session on CPU: ${runError.message}")
+                        val cpuSession = recreateCpuSession(environment)
+                        cpuSession.run(inputs)
+                    } else {
+                        throw runError
+                    }
+                }
+
+                resultOutput.use { output ->
+                    val opt = output.get("logits_per_image")
+                    val namedTensor = if (opt.isPresent) opt.get() as? OnnxTensor else null
+                    val logitsTensor = namedTensor ?: (output.get(0) as? OnnxTensor)
+                        ?: throw IllegalStateException("Model output logits tensor is null")
+                    extractLogitsFloatArray(logitsTensor)
+                }
+            } finally {
+                imageTensor.close()
+                textTensor.close()
+                maskTensor?.close()
+            }
+
+            val explicitFeaturesCount = aiQuest.features.count { it.isNotBlank() }
+            val (_, evalResult) = evaluateZeroShotFeatures(
+                queries = queries,
+                hasExplicitFeatures = explicitFeaturesCount > 0,
+                taskDescription = aiQuest.taskDescription,
+                logitsArray = logitsArray,
+                threshold = MINIMUM_ZERO_SHOT_THRESHOLD
+            )
+
+            results.value = evalResult
+            currentStep.value = EvaluationStep.COMPLETED
+
+            if (evalResult.isValid) {
+                onEvaluationComplete()
+            }
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
+            results.value = TaskValidationClient.ValidationResult(
+                isValid = false,
+                reason = "Evaluation failed: ${e.message}"
+            )
+            currentStep.value = EvaluationStep.COMPLETED
         }
     }
+
     override fun onCleared() {
         super.onCleared()
-        try {
-            modelSession?.close()
-            env?.close()
-            modelSession = null
-            env = null
-            isModelLoaded = false
-        } catch (e: Exception) {
-            Log.e("AiEvaluation", "Failed to close resources", e)
+        synchronized(sessionLock) {
+            try {
+                modelSession?.close()
+                env?.close()
+                modelSession = null
+                env = null
+                isModelLoaded = false
+                isSessionUsingNnapi = false
+                loadedModelLastModified = -1L
+            } catch (e: Throwable) {
+                Log.e("AiEvaluation", "Failed to close resources", e)
+            }
         }
     }
-
-
 }
